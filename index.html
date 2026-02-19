@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Live Pixel Diff</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: #1a1a2e; color: #e0e0e0; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+
+  /* Top bar */
+  .toolbar { display: flex; gap: 8px; padding: 10px 12px; background: #16213e; border-bottom: 1px solid #0f3460; align-items: center; flex-wrap: wrap; }
+  .toolbar input[type="text"] { flex: 1; min-width: 200px; padding: 6px 10px; border-radius: 6px; border: 1px solid #0f3460; background: #1a1a2e; color: #e0e0e0; font-size: 13px; }
+  .toolbar input[type="text"]:focus { outline: none; border-color: #e94560; }
+  .toolbar button { padding: 6px 14px; border-radius: 6px; border: none; background: #e94560; color: #fff; font-size: 13px; cursor: pointer; white-space: nowrap; }
+  .toolbar button:hover { background: #c73650; }
+  .toolbar button.secondary { background: #0f3460; }
+  .toolbar button.secondary:hover { background: #1a4a8a; }
+  .toolbar label { font-size: 12px; display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .toolbar input[type="range"] { width: 80px; }
+
+  /* Status bar */
+  .status { padding: 4px 12px; background: #16213e; border-bottom: 1px solid #0f3460; font-size: 11px; color: #888; display: flex; gap: 16px; }
+  .status .warn { color: #e9a045; }
+  .status .ok { color: #45e980; }
+
+  /* Main area */
+  .main { flex: 1; display: flex; position: relative; overflow: hidden; }
+
+  /* Panels */
+  .panel { flex: 1; display: flex; flex-direction: column; position: relative; }
+  .panel-label { position: absolute; top: 8px; left: 8px; z-index: 10; background: rgba(0,0,0,0.6); color: #fff; padding: 2px 8px; border-radius: 4px; font-size: 11px; pointer-events: none; }
+  .panel iframe { flex: 1; border: none; background: #fff; }
+
+  .divider { width: 3px; background: #0f3460; cursor: col-resize; flex-shrink: 0; }
+
+  /* Diff overlay */
+  .diff-panel { position: relative; flex: 1; display: flex; flex-direction: column; }
+  .diff-panel .panel-label { z-index: 10; }
+  #diffCanvas { flex: 1; width: 100%; height: 100%; }
+
+  /* View modes */
+  .main.side-by-side .diff-panel { display: none; }
+  .main.side-by-side .panel { flex: 1; }
+  .main.three-up .panel { flex: 1; }
+  .main.three-up .diff-panel { flex: 1; }
+  .main.overlay-mode .panel:nth-child(3) { display: none; } /* hide right panel */
+  .main.overlay-mode .divider:nth-of-type(2) { display: none; }
+  .main.overlay-mode .diff-panel { position: absolute; top: 0; left: 50%; right: 0; bottom: 0; z-index: 5; pointer-events: none; }
+
+  /* Hidden capture canvases */
+  .capture-canvas { position: absolute; top: -9999px; left: -9999px; visibility: hidden; }
+</style>
+</head>
+<body>
+
+<div class="toolbar">
+  <input type="text" id="urlA" placeholder="Left URL (same-origin required)" value="">
+  <input type="text" id="urlB" placeholder="Right URL (same-origin required)" value="">
+  <button id="loadBtn">Load</button>
+  <button id="viewToggle" class="secondary">3-Panel</button>
+  <label>
+    Threshold
+    <input type="range" id="threshold" min="0" max="100" value="10">
+    <span id="thresholdVal">10</span>
+  </label>
+  <label>
+    <input type="checkbox" id="syncScroll" checked> Sync Scroll
+  </label>
+  <label>
+    <input type="checkbox" id="syncClick" checked> Sync Clicks
+  </label>
+  <label>
+    FPS
+    <input type="range" id="fpsSlider" min="1" max="30" value="10">
+    <span id="fpsVal">10</span>
+  </label>
+</div>
+
+<div class="status" id="statusBar">
+  <span id="statusText" class="warn">Enter two URLs and click Load</span>
+  <span id="diffPercent"></span>
+  <span id="perfInfo"></span>
+</div>
+
+<div class="main three-up" id="mainArea">
+  <!-- Left (controlled) -->
+  <div class="panel" id="panelA">
+    <div class="panel-label">A — Control</div>
+    <iframe id="frameA" sandbox="allow-same-origin allow-scripts allow-forms"></iframe>
+  </div>
+
+  <div class="divider"></div>
+
+  <!-- Right (synced) -->
+  <div class="panel" id="panelB">
+    <div class="panel-label">B — Synced</div>
+    <iframe id="frameB" sandbox="allow-same-origin allow-scripts allow-forms"></iframe>
+  </div>
+
+  <div class="divider"></div>
+
+  <!-- Diff -->
+  <div class="diff-panel" id="panelDiff">
+    <div class="panel-label">Diff Overlay</div>
+    <canvas id="diffCanvas"></canvas>
+  </div>
+</div>
+
+<!-- Hidden capture canvases -->
+<canvas id="capA" class="capture-canvas"></canvas>
+<canvas id="capB" class="capture-canvas"></canvas>
+
+<!-- WebGL diff shader -->
+<script>
+// ─── WebGL Diff Engine ───────────────────────────────────────────────
+class DiffEngine {
+  constructor(canvas) {
+    this.canvas = canvas;
+    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+    if (!gl) throw new Error('WebGL not supported');
+    this.gl = gl;
+    this.threshold = 10 / 255;
+    this._init();
+  }
+
+  _init() {
+    const gl = this.gl;
+
+    // Full-screen quad
+    const verts = new Float32Array([-1,-1, 1,-1, -1,1, 1,1]);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+
+    // Shaders
+    const vs = `
+      attribute vec2 pos;
+      varying vec2 uv;
+      void main() {
+        uv = pos * 0.5 + 0.5;
+        gl_Position = vec4(pos, 0.0, 1.0);
+      }
+    `;
+
+    const fs = `
+      precision mediump float;
+      varying vec2 uv;
+      uniform sampler2D texA;
+      uniform sampler2D texB;
+      uniform float threshold;
+      uniform float mode; // 0=diff highlight, 1=blend
+
+      void main() {
+        vec2 flipped = vec2(uv.x, 1.0 - uv.y);
+        vec4 a = texture2D(texA, flipped);
+        vec4 b = texture2D(texB, flipped);
+        vec3 diff = abs(a.rgb - b.rgb);
+        float maxDiff = max(diff.r, max(diff.g, diff.b));
+
+        if (mode < 0.5) {
+          // Diff highlight: show differences in hot magenta, matching pixels dim
+          if (maxDiff > threshold) {
+            float intensity = smoothstep(threshold, threshold + 0.15, maxDiff);
+            vec3 hot = mix(vec3(1.0, 0.8, 0.0), vec3(1.0, 0.0, 0.4), intensity);
+            gl_FragColor = vec4(hot, 0.9);
+          } else {
+            // Show base image dimmed
+            gl_FragColor = vec4(a.rgb * 0.3, 0.6);
+          }
+        } else {
+          // Blend mode
+          gl_FragColor = vec4(mix(a.rgb, b.rgb, 0.5), 1.0);
+        }
+      }
+    `;
+
+    const prog = this._createProgram(vs, fs);
+    gl.useProgram(prog);
+
+    const posLoc = gl.getAttribLocation(prog, 'pos');
+    gl.enableVertexAttribArray(posLoc);
+    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+    this.uTexA = gl.getUniformLocation(prog, 'texA');
+    this.uTexB = gl.getUniformLocation(prog, 'texB');
+    this.uThreshold = gl.getUniformLocation(prog, 'threshold');
+    this.uMode = gl.getUniformLocation(prog, 'mode');
+
+    this.texA = this._createTexture(0);
+    this.texB = this._createTexture(1);
+
+    gl.uniform1i(this.uTexA, 0);
+    gl.uniform1i(this.uTexB, 1);
+    gl.uniform1f(this.uMode, 0.0);
+
+    this.program = prog;
+    this.pixelBuf = null;
+  }
+
+  _createProgram(vsSrc, fsSrc) {
+    const gl = this.gl;
+    const vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vs, vsSrc);
+    gl.compileShader(vs);
+    const fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fs, fsSrc);
+    gl.compileShader(fs);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    return prog;
+  }
+
+  _createTexture(unit) {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    return tex;
+  }
+
+  uploadCanvas(canvasA, canvasB) {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.texA);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvasA);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.texB);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvasB);
+  }
+
+  render(width, height) {
+    const gl = this.gl;
+    this.canvas.width = width;
+    this.canvas.height = height;
+    gl.viewport(0, 0, width, height);
+    gl.uniform1f(this.uThreshold, this.threshold);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  // Read back pixels to compute diff % (expensive, do sparingly)
+  computeDiffPercent(width, height) {
+    const gl = this.gl;
+    const size = width * height * 4;
+    if (!this.pixelBuf || this.pixelBuf.length !== size) {
+      this.pixelBuf = new Uint8Array(size);
+    }
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, this.pixelBuf);
+    let diffPixels = 0;
+    const total = width * height;
+    // Hot pixels have high red, low blue in our shader output
+    for (let i = 0; i < size; i += 4) {
+      if (this.pixelBuf[i] > 150 && this.pixelBuf[i + 3] > 200) diffPixels++;
+    }
+    return ((diffPixels / total) * 100).toFixed(2);
+  }
+}
+
+// ─── html2canvas-lite: capture iframe to canvas ──────────────────────
+// We use a minimal foreignObject→SVG→canvas approach for same-origin iframes.
+// Falls back gracefully if blocked by CORS.
+
+async function captureFrame(iframe, targetCanvas) {
+  let doc;
+  try {
+    doc = iframe.contentDocument || iframe.contentWindow.document;
+  } catch (e) {
+    throw new Error('cross-origin');
+  }
+
+  const width = iframe.clientWidth;
+  const height = iframe.clientHeight;
+  targetCanvas.width = width;
+  targetCanvas.height = height;
+
+  // Clone the document body into an SVG foreignObject
+  const clone = doc.documentElement.cloneNode(true);
+
+  // Inline computed styles for top-level elements (lightweight)
+  const html = new XMLSerializer().serializeToString(clone);
+
+  const svg = `
+    <svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">
+      <foreignObject width="100%" height="100%">
+        ${html}
+      </foreignObject>
+    </svg>
+  `;
+
+  const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const ctx = targetCanvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, width, height);
+      URL.revokeObjectURL(url);
+      resolve();
+    };
+    img.onerror = (e) => {
+      URL.revokeObjectURL(url);
+      // foreignObject often blocked — fall back to blank
+      reject(new Error('svg-render-blocked'));
+    };
+    img.src = url;
+  });
+}
+
+// Fallback: direct pixel copy via document rendering isn't possible,
+// so we use a secondary approach — render iframes offscreen and use
+// html2canvas from CDN as a robust fallback.
+
+let html2canvasLoaded = false;
+let html2canvasLoading = false;
+
+async function loadHtml2Canvas() {
+  if (html2canvasLoaded) return;
+  if (html2canvasLoading) {
+    await new Promise(r => {
+      const check = setInterval(() => { if (html2canvasLoaded) { clearInterval(check); r(); } }, 100);
+    });
+    return;
+  }
+  html2canvasLoading = true;
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js';
+    s.onload = () => { html2canvasLoaded = true; resolve(); };
+    s.onerror = reject;
+    document.head.appendChild(s);
+  });
+}
+
+async function captureWithHtml2Canvas(iframe, targetCanvas) {
+  await loadHtml2Canvas();
+  let doc;
+  try {
+    doc = iframe.contentDocument || iframe.contentWindow.document;
+  } catch (e) {
+    throw new Error('cross-origin');
+  }
+
+  const w = iframe.clientWidth;
+  const h = iframe.clientHeight;
+
+  const result = await html2canvas(doc.body, {
+    width: w,
+    height: h,
+    windowWidth: w,
+    windowHeight: h,
+    logging: false,
+    useCORS: true,
+    x: doc.documentElement.scrollLeft || doc.body.scrollLeft || 0,
+    y: doc.documentElement.scrollTop || doc.body.scrollTop || 0,
+  });
+
+  targetCanvas.width = w;
+  targetCanvas.height = h;
+  const ctx = targetCanvas.getContext('2d');
+  ctx.drawImage(result, 0, 0, w, h);
+}
+
+// Smart capture: try foreignObject first, fallback to html2canvas
+async function smartCapture(iframe, targetCanvas) {
+  try {
+    await captureFrame(iframe, targetCanvas);
+  } catch (e) {
+    if (e.message === 'cross-origin') throw e;
+    await captureWithHtml2Canvas(iframe, targetCanvas);
+  }
+}
+
+// ─── Scroll & Click Sync ─────────────────────────────────────────────
+class SyncManager {
+  constructor(source, target) {
+    this.source = source;
+    this.target = target;
+    this.scrollEnabled = true;
+    this.clickEnabled = true;
+    this._bound = false;
+  }
+
+  bind() {
+    if (this._bound) return;
+    this._bound = true;
+
+    const tryBind = () => {
+      let srcWin, tgtWin;
+      try {
+        srcWin = this.source.contentWindow;
+        tgtWin = this.target.contentWindow;
+        if (!srcWin || !tgtWin) return;
+        // Test access
+        void srcWin.document;
+        void tgtWin.document;
+      } catch (e) {
+        return; // cross-origin, can't sync
+      }
+
+      // Scroll sync
+      srcWin.addEventListener('scroll', () => {
+        if (!this.scrollEnabled) return;
+        try {
+          tgtWin.scrollTo(srcWin.scrollX, srcWin.scrollY);
+        } catch (e) {}
+      }, { passive: true });
+
+      // Click sync — dispatch a click at the same coordinates
+      srcWin.document.addEventListener('click', (e) => {
+        if (!this.clickEnabled) return;
+        try {
+          const evt = new MouseEvent('click', {
+            clientX: e.clientX,
+            clientY: e.clientY,
+            bubbles: true,
+          });
+          const el = tgtWin.document.elementFromPoint(e.clientX, e.clientY);
+          if (el) el.dispatchEvent(evt);
+        } catch (e) {}
+      });
+
+      // Mousemove sync for hover states
+      srcWin.document.addEventListener('mousemove', (e) => {
+        if (!this.clickEnabled) return;
+        try {
+          const evt = new MouseEvent('mousemove', {
+            clientX: e.clientX,
+            clientY: e.clientY,
+            bubbles: true,
+          });
+          tgtWin.document.dispatchEvent(evt);
+        } catch (e) {}
+      }, { passive: true });
+
+      // Input sync
+      srcWin.document.addEventListener('input', (e) => {
+        if (!this.clickEnabled) return;
+        try {
+          // Find corresponding element by same selector path
+          const path = cssPath(e.target, srcWin.document);
+          const mirror = tgtWin.document.querySelector(path);
+          if (mirror && 'value' in mirror) {
+            mirror.value = e.target.value;
+            mirror.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+        } catch (e) {}
+      });
+
+      updateStatus('Sync bound ✓', 'ok');
+    };
+
+    // Retry binding after each iframe load
+    this.source.addEventListener('load', () => setTimeout(tryBind, 200));
+    this.target.addEventListener('load', () => setTimeout(tryBind, 200));
+    setTimeout(tryBind, 500);
+  }
+}
+
+function cssPath(el, doc) {
+  const parts = [];
+  while (el && el !== doc.documentElement) {
+    let sel = el.tagName.toLowerCase();
+    if (el.id) {
+      sel += '#' + el.id;
+      parts.unshift(sel);
+      break;
+    }
+    const parent = el.parentElement;
+    if (parent) {
+      const siblings = Array.from(parent.children).filter(c => c.tagName === el.tagName);
+      if (siblings.length > 1) {
+        sel += ':nth-of-type(' + (siblings.indexOf(el) + 1) + ')';
+      }
+    }
+    parts.unshift(sel);
+    el = el.parentElement;
+  }
+  return parts.join(' > ');
+}
+
+// ─── UI Wiring ───────────────────────────────────────────────────────
+const frameA = document.getElementById('frameA');
+const frameB = document.getElementById('frameB');
+const capA = document.getElementById('capA');
+const capB = document.getElementById('capB');
+const diffCanvas = document.getElementById('diffCanvas');
+const mainArea = document.getElementById('mainArea');
+
+let diffEngine;
+try {
+  diffEngine = new DiffEngine(diffCanvas);
+} catch (e) {
+  updateStatus('WebGL not available: ' + e.message, 'warn');
+}
+
+const sync = new SyncManager(frameA, frameB);
+
+let running = false;
+let loopHandle = null;
+let targetFps = 10;
+
+function updateStatus(text, cls = '') {
+  const el = document.getElementById('statusText');
+  el.textContent = text;
+  el.className = cls;
+}
+
+// Proxy detection: if served from proxy.ts, route iframe URLs through /proxy
+const hasProxy = location.port === '3333'; // proxy.ts serves on 3333
+function proxyWrap(url) {
+  if (!hasProxy) return url;
+  if (url.startsWith('/proxy') || url.startsWith('about:')) return url;
+  return '/proxy?url=' + encodeURIComponent(url);
+}
+
+// Load URLs
+document.getElementById('loadBtn').addEventListener('click', () => {
+  const a = document.getElementById('urlA').value.trim();
+  const b = document.getElementById('urlB').value.trim();
+  if (!a || !b) { updateStatus('Enter both URLs', 'warn'); return; }
+
+  frameA.src = proxyWrap(a);
+  frameB.src = proxyWrap(b);
+  sync.bind();
+  updateStatus('Loading frames…', 'warn');
+
+  // Start diff loop after frames load
+  let loaded = 0;
+  const onLoad = () => {
+    loaded++;
+    if (loaded >= 2) {
+      updateStatus('Frames loaded — starting diff', 'ok');
+      startDiffLoop();
+    }
+  };
+  frameA.addEventListener('load', onLoad, { once: true });
+  frameB.addEventListener('load', onLoad, { once: true });
+});
+
+// View mode toggle
+const modes = ['three-up', 'side-by-side', 'overlay-mode'];
+let modeIdx = 0;
+const modeLabels = ['3-Panel', 'Side-by-Side', 'Overlay'];
+document.getElementById('viewToggle').addEventListener('click', () => {
+  modeIdx = (modeIdx + 1) % modes.length;
+  mainArea.className = 'main ' + modes[modeIdx];
+  document.getElementById('viewToggle').textContent = modeLabels[modeIdx];
+});
+
+// Threshold
+document.getElementById('threshold').addEventListener('input', (e) => {
+  const v = parseInt(e.target.value);
+  document.getElementById('thresholdVal').textContent = v;
+  if (diffEngine) diffEngine.threshold = v / 255;
+});
+
+// FPS
+document.getElementById('fpsSlider').addEventListener('input', (e) => {
+  targetFps = parseInt(e.target.value);
+  document.getElementById('fpsVal').textContent = targetFps;
+});
+
+// Sync toggles
+document.getElementById('syncScroll').addEventListener('change', (e) => { sync.scrollEnabled = e.target.checked; });
+document.getElementById('syncClick').addEventListener('change', (e) => { sync.clickEnabled = e.target.checked; });
+
+// ─── Diff Loop ───────────────────────────────────────────────────────
+let frameCount = 0;
+let lastStatTime = performance.now();
+
+async function diffTick() {
+  if (!running || !diffEngine) return;
+
+  const t0 = performance.now();
+  let crossOriginBlocked = false;
+
+  try {
+    await Promise.all([
+      smartCapture(frameA, capA),
+      smartCapture(frameB, capB),
+    ]);
+  } catch (e) {
+    if (e.message === 'cross-origin') {
+      crossOriginBlocked = true;
+      updateStatus('⚠ Cross-origin blocked — use same-origin URLs or a proxy', 'warn');
+    }
+  }
+
+  if (!crossOriginBlocked) {
+    const w = Math.max(capA.width, capB.width) || 400;
+    const h = Math.max(capA.height, capB.height) || 300;
+
+    diffEngine.uploadCanvas(capA, capB);
+    diffEngine.render(w, h);
+
+    // Compute diff % every 10th frame to save perf
+    frameCount++;
+    if (frameCount % 10 === 0) {
+      const pct = diffEngine.computeDiffPercent(w, h);
+      document.getElementById('diffPercent').textContent = `Diff: ${pct}%`;
+    }
+
+    const elapsed = performance.now() - t0;
+    const now = performance.now();
+    if (now - lastStatTime > 1000) {
+      document.getElementById('perfInfo').textContent = `Capture+render: ${elapsed.toFixed(1)}ms`;
+      lastStatTime = now;
+    }
+  }
+
+  if (running) {
+    loopHandle = setTimeout(diffTick, 1000 / targetFps);
+  }
+}
+
+function startDiffLoop() {
+  running = true;
+  frameCount = 0;
+  diffTick();
+}
+
+function stopDiffLoop() {
+  running = false;
+  if (loopHandle) clearTimeout(loopHandle);
+}
+
+// ─── Demo: load with query params ────────────────────────────────────
+const params = new URLSearchParams(location.search);
+if (params.get('a')) document.getElementById('urlA').value = params.get('a');
+if (params.get('b')) document.getElementById('urlB').value = params.get('b');
+if (params.get('a') && params.get('b')) document.getElementById('loadBtn').click();
+</script>
+</body>
+</html>
